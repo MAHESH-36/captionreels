@@ -134,7 +134,7 @@ export function ExportTab({
           className="flex items-start gap-2.5 rounded-xl bg-rose-500/10 p-3 text-xs text-rose-200 ring-1 ring-rose-500/30"
         >
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
-          <p>{exportState.error}</p>
+          <p className="min-w-0 break-words leading-relaxed">{exportState.error}</p>
         </div>
       )}
 

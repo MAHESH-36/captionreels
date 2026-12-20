@@ -14,6 +14,12 @@ import {
   wrapWordsToWidth,
 } from './captions';
 import { computeCaptionCacheKey, getCaptionAnimationDuration } from './captionCache';
+import {
+  H264_CODEC_CANDIDATES,
+  buildVideoEncoderConfigs,
+  ensureEvenDimension,
+  formatExportError,
+} from './exportConfig';
 import { createStyleFromPreset } from './presets';
 
 test('validateVideoFile accepts mobile .mov/.mp4/.m4v/.3gp with empty MIME type', () => {
@@ -193,4 +199,30 @@ test('computeCaptionCacheKey reuses settled frames and invalidates on change', (
     computeCaptionCacheKey(lines[0], 0, minimal, 0.01),
     computeCaptionCacheKey(lines[0], 0, minimal, 0.5)
   );
+});
+
+test('buildVideoEncoderConfigs enforces even dimensions, latencyMode quality, and hardware fallback order', () => {
+  assert.equal(ensureEvenDimension(1081), 1080);
+  assert.equal(ensureEvenDimension(1920), 1920);
+  assert.equal(ensureEvenDimension(1), 2);
+
+  const configs = buildVideoEncoderConfigs(1081, 1921, 30, 8_000_000);
+  assert.equal(configs.length, H264_CODEC_CANDIDATES.length * 4);
+
+  for (const cfg of configs) {
+    assert.equal(cfg.width % 2, 0);
+    assert.equal(cfg.height % 2, 0);
+    if (cfg.latencyMode !== undefined) {
+      assert.equal(cfg.latencyMode, 'quality');
+    }
+  }
+
+  // First codec block prefers hardware; next prefers no-preference; third prefers software
+  assert.equal(configs[0].codec, 'avc1.4d0032');
+  assert.equal(configs[0].hardwareAcceleration, 'prefer-hardware');
+  assert.equal(configs[4].hardwareAcceleration, 'no-preference');
+  assert.equal(configs[8].hardwareAcceleration, 'prefer-software');
+  assert.equal(configs[12].hardwareAcceleration, undefined);
+
+  assert.equal(formatExportError(new Error('Unsupported profile')), 'Unsupported profile');
 });

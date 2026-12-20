@@ -1,6 +1,11 @@
 import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import type { CaptionStyle, CaptionWord, FitMode } from '../types/captions';
 import { groupWordsIntoLines } from './captions';
+import {
+  buildVideoEncoderConfigs,
+  ensureEvenDimension,
+  formatExportError,
+} from './exportConfig';
 import { CANVAS_HEIGHT, CANVAS_WIDTH } from './presets';
 import { CaptionOverlayCache, renderCaptionFrame } from './canvasRenderer';
 
@@ -23,6 +28,8 @@ export interface ExportResult {
   engineLabel: string;
 }
 
+const EXPORT_WIDTH = ensureEvenDimension(CANVAS_WIDTH); // 1080 (strictly even)
+const EXPORT_HEIGHT = ensureEvenDimension(CANVAS_HEIGHT); // 1920 (strictly even)
 const EXPORT_VIDEO_BITRATE = 8_000_000; // Full crisp 1080x1920 quality (8 Mbps)
 const EXPORT_FPS = 30;
 
@@ -42,7 +49,10 @@ async function loadHiddenVideo(src: string): Promise<VideoWithRVFC> {
   video.crossOrigin = 'anonymous';
 
   await new Promise<void>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error('Timed out loading video for export.')), 15000);
+    const timer = window.setTimeout(
+      () => reject(new Error('Timed out loading video for export.')),
+      15000
+    );
     video.onloadeddata = () => {
       window.clearTimeout(timer);
       resolve();
@@ -75,74 +85,51 @@ async function decodeOriginalAudio(videoFile: File): Promise<AudioBuffer | null>
   }
 }
 
-async function selectWebCodecsVideoConfig(
+/**
+ * Queries VideoEncoder.isConfigSupported() across compatible H.264 profiles/levels
+ * using latencyMode: "quality", returning all supported configs in priority order
+ * (prefer-hardware -> no-preference -> prefer-software -> bare fallback).
+ */
+async function getSupportedWebCodecsConfigs(
   width: number,
   height: number,
   fps: number
-): Promise<VideoEncoderConfig | null> {
+): Promise<{ configs: VideoEncoderConfig[]; probeErrors: string[] }> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
-    return null;
+    return {
+      configs: [],
+      probeErrors: ['WebCodecs VideoEncoder is not available in this browser.'],
+    };
   }
 
-  // Prefer hardware GPU acceleration + realtime latency for rapid mobile/desktop encoding
-  // at full 1080x1920 resolution and high bitrate.
-  const candidates: VideoEncoderConfig[] = [
-    {
-      codec: 'avc1.4d002a', // Main Profile Level 4.2 (1080p30/60)
-      width,
-      height,
-      bitrate: EXPORT_VIDEO_BITRATE,
-      framerate: fps,
-      hardwareAcceleration: 'prefer-hardware',
-      latencyMode: 'realtime',
-    },
-    {
-      codec: 'avc1.420028', // Baseline Profile Level 4.0
-      width,
-      height,
-      bitrate: EXPORT_VIDEO_BITRATE,
-      framerate: fps,
-      hardwareAcceleration: 'prefer-hardware',
-      latencyMode: 'realtime',
-    },
-    {
-      codec: 'avc1.4d002a',
-      width,
-      height,
-      bitrate: EXPORT_VIDEO_BITRATE,
-      framerate: fps,
-      hardwareAcceleration: 'no-preference',
-      latencyMode: 'realtime',
-    },
-    {
-      codec: 'avc1.420028',
-      width,
-      height,
-      bitrate: EXPORT_VIDEO_BITRATE,
-      framerate: fps,
-      hardwareAcceleration: 'no-preference',
-      latencyMode: 'realtime',
-    },
-    {
-      codec: 'avc1.420028',
-      width,
-      height,
-      bitrate: EXPORT_VIDEO_BITRATE,
-      framerate: fps,
-    },
-  ];
+  const candidates = buildVideoEncoderConfigs(width, height, fps, EXPORT_VIDEO_BITRATE);
+  const supported: VideoEncoderConfig[] = [];
+  const seenKeys = new Set<string>();
+  const probeErrors: string[] = [];
 
   for (const cfg of candidates) {
     try {
-      const support = await VideoEncoder.isConfigSupported(cfg);
-      if (support.supported) {
-        return support.config ?? cfg;
+      const result = await VideoEncoder.isConfigSupported(cfg);
+      if (result.supported) {
+        const finalCfg: VideoEncoderConfig = {
+          ...(result.config ?? cfg),
+          width: ensureEvenDimension((result.config ?? cfg).width),
+          height: ensureEvenDimension((result.config ?? cfg).height),
+        };
+        const dedupeKey = `${finalCfg.codec}|${finalCfg.hardwareAcceleration ?? 'default'}|${finalCfg.latencyMode ?? 'default'}`;
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey);
+          supported.push(finalCfg);
+        }
       }
-    } catch {
-      // Try next candidate
+    } catch (err) {
+      probeErrors.push(
+        `${cfg.codec}/${cfg.hardwareAcceleration ?? 'default'}: ${formatExportError(err)}`
+      );
     }
   }
-  return null;
+
+  return { configs: supported, probeErrors };
 }
 
 async function selectAudioEncoderConfig(
@@ -259,17 +246,20 @@ async function waitForVideoSeek(video: HTMLVideoElement, timeSec: number): Promi
     };
     video.addEventListener('seeked', onSeeked, { once: true });
     video.addEventListener('error', onError, { once: true });
-    video.currentTime = Math.min(Math.max(0, timeSec), Math.max(0, (video.duration || timeSec) - 0.01));
+    video.currentTime = Math.min(
+      Math.max(0, timeSec),
+      Math.max(0, (video.duration || timeSec) - 0.01)
+    );
   });
 }
 
 /**
- * Fast hardware-accelerated WebCodecs export pipeline.
- * - Full 1080x1920 resolution (8 Mbps H.264) & original audio quality (up to 192 kbps AAC).
+ * Fast WebCodecs H.264 + AAC export pipeline.
+ * - Full even 1080x1920 resolution (8 Mbps H.264) & original audio quality (up to 192 kbps AAC).
  * - Uses sequential `requestVideoFrameCallback` playback instead of slow per-frame `currentTime` seeking.
  * - Reuses an offscreen `CaptionOverlayCache` so typography only redraws when active word/style changes.
  */
-async function exportWithWebCodecs(
+async function exportWithWebCodecsConfig(
   params: ExportVideoParams,
   videoConfig: VideoEncoderConfig
 ): Promise<ExportResult> {
@@ -287,18 +277,20 @@ async function exportWithWebCodecs(
   } = params;
 
   const canvas = document.createElement('canvas');
-  canvas.width = CANVAS_WIDTH;
-  canvas.height = CANVAS_HEIGHT;
+  canvas.width = EXPORT_WIDTH;
+  canvas.height = EXPORT_HEIGHT;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not initialize 2D export canvas.');
 
-  const overlayCache = new CaptionOverlayCache(CANVAS_WIDTH, CANVAS_HEIGHT);
+  const overlayCache = new CaptionOverlayCache(EXPORT_WIDTH, EXPORT_HEIGHT);
   const effectiveWordsPerLine = style.presetId === 'oneword' ? 1 : style.wordsPerLine;
   const preGroupedLines = groupWordsIntoLines(words, effectiveWordsPerLine);
 
   // Load video and decode original audio concurrently to shave startup latency
   const [hiddenVideo, audioBuffer] = await Promise.all([
-    sourceKind === 'upload' && previewVideoUrl ? loadHiddenVideo(previewVideoUrl) : Promise.resolve(null),
+    sourceKind === 'upload' && previewVideoUrl
+      ? loadHiddenVideo(previewVideoUrl)
+      : Promise.resolve(null),
     sourceKind === 'upload' && videoFile ? decodeOriginalAudio(videoFile) : Promise.resolve(null),
   ]);
 
@@ -310,8 +302,8 @@ async function exportWithWebCodecs(
     target,
     video: {
       codec: 'avc',
-      width: CANVAS_WIDTH,
-      height: CANVAS_HEIGHT,
+      width: EXPORT_WIDTH,
+      height: EXPORT_HEIGHT,
     },
     ...(hasAudio && audioConfig
       ? {
@@ -332,7 +324,20 @@ async function exportWithWebCodecs(
       encoderError = err instanceof Error ? err : new Error(String(err));
     },
   });
-  videoEncoder.configure(videoConfig);
+
+  try {
+    videoEncoder.configure({
+      ...videoConfig,
+      width: EXPORT_WIDTH,
+      height: EXPORT_HEIGHT,
+    });
+  } catch (err) {
+    overlayCache.dispose();
+    if (videoEncoder.state !== 'closed') videoEncoder.close();
+    hiddenVideo?.pause();
+    hiddenVideo?.removeAttribute('src');
+    throw err;
+  }
 
   const maxVideoPct = hasAudio ? 84 : 94;
   let lastTimestampUs = -1;
@@ -408,7 +413,6 @@ async function exportWithWebCodecs(
           hiddenVideo.addEventListener('ended', onEnded, { once: true });
           hiddenVideo.addEventListener('error', onVideoErr, { once: true });
 
-          // Safety cap in case a browser omits the final ended event
           safetyTimer = window.setTimeout(() => finish(), Math.ceil((targetDuration + 12) * 1000));
 
           const processFrame = (mediaTime: number) => {
@@ -426,8 +430,8 @@ async function exportWithWebCodecs(
             renderCaptionFrame({
               ctx,
               source: hiddenVideo,
-              sourceWidth: hiddenVideo.videoWidth || CANVAS_WIDTH,
-              sourceHeight: hiddenVideo.videoHeight || CANVAS_HEIGHT,
+              sourceWidth: hiddenVideo.videoWidth || EXPORT_WIDTH,
+              sourceHeight: hiddenVideo.videoHeight || EXPORT_HEIGHT,
               isDemoPoster: false,
               fitMode,
               words,
@@ -439,9 +443,13 @@ async function exportWithWebCodecs(
               showSafeZoneGuides: false, // STRICTLY off during export
             });
 
-            // Skip enqueuing if GPU queue is momentarily backed up to preserve memory
             if (videoEncoder.encodeQueueSize < 16) {
-              encodeCurrentCanvas(clamped);
+              try {
+                encodeCurrentCanvas(clamped);
+              } catch (encodeErr) {
+                finish(encodeErr);
+                return;
+              }
             }
 
             if (frameIndex % 3 === 0 || clamped >= targetDuration - 0.04) {
@@ -489,8 +497,8 @@ async function exportWithWebCodecs(
           renderCaptionFrame({
             ctx,
             source: hiddenVideo,
-            sourceWidth: hiddenVideo.videoWidth || CANVAS_WIDTH,
-            sourceHeight: hiddenVideo.videoHeight || CANVAS_HEIGHT,
+            sourceWidth: hiddenVideo.videoWidth || EXPORT_WIDTH,
+            sourceHeight: hiddenVideo.videoHeight || EXPORT_HEIGHT,
             isDemoPoster: false,
             fitMode,
             words,
@@ -512,7 +520,7 @@ async function exportWithWebCodecs(
         }
       }
     } else {
-      // Demo still poster: render straight into hardware encoder at maximum speed (faster than real time)
+      // Demo still poster: render straight into encoder at maximum speed
       const totalFrames = Math.max(1, Math.round(duration * EXPORT_FPS));
       for (let i = 0; i < totalFrames; i++) {
         if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
@@ -522,8 +530,8 @@ async function exportWithWebCodecs(
         renderCaptionFrame({
           ctx,
           source: demoImage,
-          sourceWidth: demoImage?.naturalWidth || CANVAS_WIDTH,
-          sourceHeight: demoImage?.naturalHeight || CANVAS_HEIGHT,
+          sourceWidth: demoImage?.naturalWidth || EXPORT_WIDTH,
+          sourceHeight: demoImage?.naturalHeight || EXPORT_HEIGHT,
           isDemoPoster: true,
           fitMode,
           words,
@@ -548,6 +556,10 @@ async function exportWithWebCodecs(
       }
     }
 
+    if (frameIndex === 0) {
+      throw new Error('No video frames were decoded during export.');
+    }
+
     await videoEncoder.flush();
     if (encoderError) throw encoderError;
     videoEncoder.close();
@@ -561,12 +573,17 @@ async function exportWithWebCodecs(
     muxer.finalize();
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
 
+    const modeBadge =
+      videoConfig.hardwareAcceleration === 'prefer-hardware'
+        ? ' · GPU'
+        : videoConfig.hardwareAcceleration === 'prefer-software'
+        ? ' · SW'
+        : '';
+
     return {
       blob,
       filename: 'captionreel-9x16.mp4',
-      engineLabel: `H.264 MP4 · 1080×1920${
-        videoConfig.hardwareAcceleration === 'prefer-hardware' ? ' · GPU' : ''
-      }`,
+      engineLabel: `H.264 MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT}${modeBadge}`,
     };
   } finally {
     overlayCache.dispose();
@@ -579,10 +596,15 @@ async function exportWithWebCodecs(
 }
 
 /**
- * Fallback export pipeline: records exact 1080x1920 canvas frames (with cached caption overlay
- * and sequential requestVideoFrameCallback playback) to WebM at 8 Mbps, then muxes to H.264/AAC MP4.
+ * Fallback export pipeline when WebCodecs cannot encode H.264 on a device:
+ * 1. Tries native browser MediaRecorder MP4 recording directly (zero server needed on modern Android/iOS).
+ * 2. Otherwise records high-bitrate WebM and requests /api/remux-mp4 (Express server w/ ffmpeg).
+ * Surfaces the exact underlying error message from WebCodecs and/or the fallback.
  */
-async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Promise<ExportResult> {
+async function exportWithMediaRecorderFallback(
+  params: ExportVideoParams,
+  webCodecsFailureSummary: string
+): Promise<ExportResult> {
   const {
     sourceKind,
     videoFile,
@@ -596,13 +618,19 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
     onProgress,
   } = params;
 
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error(
+      `Export unavailable in this browser. WebCodecs: ${webCodecsFailureSummary}`
+    );
+  }
+
   const canvas = document.createElement('canvas');
-  canvas.width = CANVAS_WIDTH;
-  canvas.height = CANVAS_HEIGHT;
+  canvas.width = EXPORT_WIDTH;
+  canvas.height = EXPORT_HEIGHT;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) throw new Error('Could not initialize 2D export canvas.');
 
-  const overlayCache = new CaptionOverlayCache(CANVAS_WIDTH, CANVAS_HEIGHT);
+  const overlayCache = new CaptionOverlayCache(EXPORT_WIDTH, EXPORT_HEIGHT);
   const effectiveWordsPerLine = style.presetId === 'oneword' ? 1 : style.wordsPerLine;
   const preGroupedLines = groupWordsIntoLines(words, effectiveWordsPerLine);
 
@@ -612,17 +640,48 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
     hiddenVideo.currentTime = 0;
   }
 
-  const stream = canvas.captureStream(EXPORT_FPS);
-  const preferredMime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-    ? 'video/webm;codecs=vp9'
-    : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-    ? 'video/webm;codecs=vp8'
-    : 'video/webm';
+  const mimeCandidates = [
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  const preferredMime =
+    mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
+  const isNativeMp4 = preferredMime.startsWith('video/mp4');
 
-  const recorder = new MediaRecorder(stream, {
-    mimeType: preferredMime,
-    videoBitsPerSecond: EXPORT_VIDEO_BITRATE,
-  });
+  const stream = canvas.captureStream(EXPORT_FPS);
+  // Preserve original audio track inside MediaRecorder when recording native MP4 directly
+  if (isNativeMp4 && hiddenVideo) {
+    try {
+      const cap = (hiddenVideo as unknown as { captureStream?: () => MediaStream }).captureStream?.();
+      const audioTrack = cap?.getAudioTracks?.()?.[0];
+      if (audioTrack) {
+        hiddenVideo.muted = false;
+        stream.addTrack(audioTrack);
+      }
+    } catch {
+      // Continue silently with video stream if browser blocks audio captureStream
+    }
+  }
+
+  let recorder: MediaRecorder;
+  try {
+    recorder = new MediaRecorder(stream, {
+      mimeType: preferredMime,
+      videoBitsPerSecond: EXPORT_VIDEO_BITRATE,
+    });
+  } catch (err) {
+    overlayCache.dispose();
+    hiddenVideo?.pause();
+    hiddenVideo?.removeAttribute('src');
+    stream.getTracks().forEach((t) => t.stop());
+    throw new Error(
+      `WebCodecs failed (${webCodecsFailureSummary}); MediaRecorder failed (${formatExportError(err)})`
+    );
+  }
 
   const chunks: BlobPart[] = [];
   recorder.ondataavailable = (ev) => {
@@ -631,7 +690,10 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
 
   const stopPromise = new Promise<Blob>((resolve, reject) => {
     recorder.onstop = () => resolve(new Blob(chunks, { type: preferredMime }));
-    recorder.onerror = () => reject(new Error('Canvas recording failed.'));
+    recorder.onerror = (e) => {
+      const recErr = (e as unknown as { error?: Error })?.error;
+      reject(new Error(`Canvas recording failed: ${formatExportError(recErr ?? 'unknown')}`));
+    };
   });
 
   recorder.start(250);
@@ -665,12 +727,12 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
           source: sourceKind === 'demo' ? demoImage : hiddenVideo,
           sourceWidth:
             sourceKind === 'demo'
-              ? demoImage?.naturalWidth || CANVAS_WIDTH
-              : hiddenVideo?.videoWidth || CANVAS_WIDTH,
+              ? demoImage?.naturalWidth || EXPORT_WIDTH
+              : hiddenVideo?.videoWidth || EXPORT_WIDTH,
           sourceHeight:
             sourceKind === 'demo'
-              ? demoImage?.naturalHeight || CANVAS_HEIGHT
-              : hiddenVideo?.videoHeight || CANVAS_HEIGHT,
+              ? demoImage?.naturalHeight || EXPORT_HEIGHT
+              : hiddenVideo?.videoHeight || EXPORT_HEIGHT,
           isDemoPoster: sourceKind === 'demo',
           fitMode,
           words,
@@ -682,7 +744,7 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
           showSafeZoneGuides: false,
         });
 
-        const pct = Math.round((clamped / Math.max(0.1, duration)) * 78);
+        const pct = Math.round((clamped / Math.max(0.1, duration)) * (isNativeMp4 ? 95 : 78));
         onProgress(
           pct,
           'rendering',
@@ -709,11 +771,20 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
     });
 
     recorder.stop();
-    const webmBlob = await stopPromise;
+    const recordedBlob = await stopPromise;
+
+    if (isNativeMp4) {
+      return {
+        blob: new Blob([recordedBlob], { type: 'video/mp4' }),
+        filename: 'captionreel-9x16.mp4',
+        engineLabel: `MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT} · Recorder`,
+      };
+    }
+
     onProgress(84, 'muxing', 'Finalizing full 1080p H.264 MP4...');
 
     const form = new FormData();
-    form.append('video', webmBlob, 'rendered.webm');
+    form.append('video', recordedBlob, 'rendered.webm');
     if (sourceKind === 'upload' && videoFile) {
       form.append('audio', videoFile, videoFile.name);
     }
@@ -725,15 +796,18 @@ async function exportWithMediaRecorderAndFfmpeg(params: ExportVideoParams): Prom
     });
 
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || 'MP4 conversion failed.');
+      const data = (await res.json().catch(() => ({}))) as { error?: string; details?: string };
+      const remuxDetail = data.error || data.details || `HTTP ${res.status}`;
+      throw new Error(
+        `Export failed — WebCodecs: ${webCodecsFailureSummary} | Remux: ${remuxDetail}`
+      );
     }
 
     const mp4Blob = await res.blob();
     return {
       blob: mp4Blob,
       filename: 'captionreel-9x16.mp4',
-      engineLabel: 'H.264 MP4 · 1080×1920',
+      engineLabel: `H.264 MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT}`,
     };
   } finally {
     overlayCache.dispose();
@@ -747,17 +821,32 @@ export async function exportCaptionedVideo(params: ExportVideoParams): Promise<E
   await document.fonts?.ready;
   params.onProgress(3, 'preparing', 'Preparing 1080×1920 export...');
 
-  const videoConfig = await selectWebCodecsVideoConfig(CANVAS_WIDTH, CANVAS_HEIGHT, EXPORT_FPS);
-  if (videoConfig) {
+  const { configs, probeErrors } = await getSupportedWebCodecsConfigs(
+    EXPORT_WIDTH,
+    EXPORT_HEIGHT,
+    EXPORT_FPS
+  );
+
+  const attemptErrors: string[] = [...probeErrors];
+
+  // Try each supported WebCodecs config in priority order (prefer-hardware -> no-preference -> prefer-software)
+  for (const cfg of configs) {
     try {
-      return await exportWithWebCodecs(params, videoConfig);
+      return await exportWithWebCodecsConfig(params, cfg);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
-      // Fall through to reliable MediaRecorder + ffmpeg H.264 MP4 pipeline
+      attemptErrors.push(
+        `${cfg.codec}/${cfg.hardwareAcceleration ?? 'default'}: ${formatExportError(err)}`
+      );
     }
   }
 
-  return exportWithMediaRecorderAndFfmpeg(params);
+  const webCodecsSummary =
+    attemptErrors.length > 0
+      ? attemptErrors[attemptErrors.length - 1]
+      : 'No supported H.264 WebCodecs profile found for 1080×1920.';
+
+  return exportWithMediaRecorderFallback(params, webCodecsSummary);
 }

@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildSrt,
+  clampSafeZoneY,
+  computeFitRect,
+  filterFillerWords,
+  findActiveLine,
+  formatTimecode,
+  groupWordsIntoLines,
+  parseGeminiTranscript,
+  repairTimestamps,
+  validateVideoFile,
+  wrapWordsToWidth,
+} from './captions';
+
+test('validateVideoFile accepts mobile .mov/.mp4/.m4v/.3gp with empty MIME type', () => {
+  const iosMov = validateVideoFile({ name: 'IMG_4821.MOV', type: '', size: 1024000 });
+  assert.equal(iosMov.valid, true);
+  assert.equal(iosMov.extension, '.mov');
+  assert.equal(iosMov.needsServerAudioFallback, true);
+
+  const android3gp = validateVideoFile({
+    name: 'clip.3gp',
+    type: 'application/octet-stream',
+    size: 512000,
+  });
+  assert.equal(android3gp.valid, true);
+  assert.equal(android3gp.needsServerAudioFallback, true);
+
+  const m4v = validateVideoFile({ name: 'reel.m4v', type: '', size: 2048 });
+  assert.equal(m4v.valid, true);
+
+  const webm = validateVideoFile({ name: 'capture.webm', type: 'video/webm', size: 4096 });
+  assert.equal(webm.valid, true);
+  assert.equal(webm.needsServerAudioFallback, false);
+});
+
+test('validateVideoFile rejects non-video and empty files', () => {
+  const txt = validateVideoFile({ name: 'notes.txt', type: 'text/plain', size: 500 });
+  assert.equal(txt.valid, false);
+  assert.ok(txt.error);
+
+  const empty = validateVideoFile({ name: 'clip.mp4', type: 'video/mp4', size: 0 });
+  assert.equal(empty.valid, false);
+});
+
+test('repairTimestamps handles NaN, inverted, overlapping, and out-of-range timings', () => {
+  const repaired = repairTimestamps(
+    [
+      { word: 'Hello', start: Number.NaN, end: -1 },
+      { word: 'world', start: 0.1, end: 0.05 },
+      { word: 'now', start: 0.2, end: 5.0 },
+    ],
+    2.5
+  );
+  assert.equal(repaired.length, 3);
+  for (let i = 0; i < repaired.length; i++) {
+    assert.ok(Number.isFinite(repaired[i].start));
+    assert.ok(Number.isFinite(repaired[i].end));
+    assert.ok(repaired[i].end > repaired[i].start);
+    assert.ok(repaired[i].end <= 2.5);
+    if (i > 0) {
+      assert.ok(repaired[i].start >= repaired[i - 1].start);
+    }
+  }
+});
+
+test('parseGeminiTranscript handles markdown fences and wrapped objects', () => {
+  const fenced = '```json\n{"words":[{"word":"Hi","start":0.1,"end":0.4,"emoji":"👋"},{"word":"there","start":0.42,"end":0.8}]}\n```';
+  const res = parseGeminiTranscript(fenced, 5);
+  assert.equal(res.error, undefined);
+  assert.equal(res.words.length, 2);
+  assert.equal(res.words[0].emoji, '👋');
+
+  const bad = parseGeminiTranscript('not json at all');
+  assert.equal(bad.words.length, 0);
+  assert.ok(bad.error);
+});
+
+test('filterFillerWords removes um/uh/like without mutating source', () => {
+  const input = [
+    { id: '1', word: 'So', start: 0, end: 0.2 },
+    { id: '2', word: 'um,', start: 0.2, end: 0.4 },
+    { id: '3', word: 'this', start: 0.4, end: 0.6 },
+    { id: '4', word: 'like', start: 0.6, end: 0.8 },
+    { id: '5', word: 'works!', start: 0.8, end: 1.1 },
+    { id: '6', word: 'uh', start: 1.1, end: 1.3 },
+  ];
+  const filtered = filterFillerWords(input);
+  assert.deepEqual(
+    filtered.map((w) => w.word),
+    ['So', 'this', 'works!']
+  );
+  assert.equal(input.length, 6);
+});
+
+test('groupWordsIntoLines respects wordsPerLine modes and pauses', () => {
+  const words = repairTimestamps([
+    { word: 'One', start: 0, end: 0.3 },
+    { word: 'two', start: 0.32, end: 0.6 },
+    { word: 'three', start: 0.62, end: 0.9 },
+    { word: 'four', start: 2.0, end: 2.3 },
+    { word: 'five', start: 2.35, end: 2.6 },
+  ]);
+
+  const single = groupWordsIntoLines(words, 1);
+  assert.equal(single.length, 5);
+
+  const triple = groupWordsIntoLines(words, 3);
+  assert.equal(triple.length, 2);
+  assert.equal(triple[0].words.length, 3);
+  assert.equal(triple[1].words.length, 2);
+});
+
+test('wrapWordsToWidth prevents text from overflowing safe margins', () => {
+  const words = repairTimestamps([
+    { word: 'SUPERLONG', start: 0, end: 0.3 },
+    { word: 'VERTICAL', start: 0.3, end: 0.6 },
+    { word: 'CAPTION', start: 0.6, end: 0.9 },
+  ]);
+  const rows = wrapWordsToWidth(words, 120, (t) => t.length * 10, 8);
+  assert.equal(rows.length, 3);
+});
+
+test('findActiveLine locates current line and active word index', () => {
+  const words = repairTimestamps([
+    { word: 'Hello', start: 0.2, end: 0.5 },
+    { word: 'world', start: 0.52, end: 0.9 },
+  ]);
+  const lines = groupWordsIntoLines(words, 3);
+  const hit = findActiveLine(lines, 0.6);
+  assert.ok(hit);
+  assert.equal(hit.activeWordIndex, 1);
+  assert.equal(findActiveLine(lines, 3.0), null);
+});
+
+test('buildSrt outputs valid SRT cues and timestamps', () => {
+  const words = repairTimestamps([
+    { word: 'Hello', start: 0.5, end: 1.0 },
+    { word: 'world', start: 1.05, end: 1.75, emoji: '🌍' },
+  ]);
+  const srt = buildSrt(words, 3, true);
+  assert.ok(srt.includes('00:00:00,500 --> 00:00:01,750'));
+  assert.ok(srt.includes('Hello world 🌍'));
+});
+
+test('computeFitRect and clampSafeZoneY keep geometry bounded', () => {
+  const contained = computeFitRect(1920, 1080, 1080, 1920, 'contain');
+  assert.equal(contained.width, 1080);
+  assert.ok(contained.height < 1920);
+  assert.ok(contained.y > 0);
+
+  const covered = computeFitRect(1920, 1080, 1080, 1920, 'cover');
+  assert.equal(covered.height, 1920);
+  assert.ok(covered.width > 1080);
+
+  assert.equal(clampSafeZoneY(0.01), 0.18);
+  assert.equal(clampSafeZoneY(0.99), 0.78);
+  assert.equal(formatTimecode(65.4), '1:05.4');
+});

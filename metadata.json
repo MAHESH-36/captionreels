@@ -1,0 +1,6 @@
+{
+  "name": "CaptionReel",
+  "description": "Mobile-first 9:16 AI video caption studio with word-by-word animated presets, safe-zone positioning, and watermark-free MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

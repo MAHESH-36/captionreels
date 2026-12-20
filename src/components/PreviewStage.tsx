@@ -73,15 +73,25 @@ export function PreviewStage({
     if (!ctx) return;
 
     const videoEl = videoRef.current;
-    const sourceEl = sourceKind === 'demo' ? demoImage : videoEl;
+    const videoReady =
+      sourceKind === 'upload' &&
+      videoEl &&
+      videoEl.readyState >= 2 &&
+      videoEl.videoWidth > 0 &&
+      videoEl.videoHeight > 0;
+    const sourceEl = sourceKind === 'demo' ? demoImage : videoReady ? videoEl : null;
     const sw =
       sourceKind === 'demo'
         ? demoImage?.naturalWidth || CANVAS_WIDTH
-        : videoEl?.videoWidth || CANVAS_WIDTH;
+        : videoReady && videoEl
+        ? videoEl.videoWidth
+        : CANVAS_WIDTH;
     const sh =
       sourceKind === 'demo'
         ? demoImage?.naturalHeight || CANVAS_HEIGHT
-        : videoEl?.videoHeight || CANVAS_HEIGHT;
+        : videoReady && videoEl
+        ? videoEl.videoHeight
+        : CANVAS_HEIGHT;
 
     renderCaptionFrame({
       ctx,

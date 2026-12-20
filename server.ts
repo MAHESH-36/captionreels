@@ -123,10 +123,27 @@ const upload = multer({
   },
 });
 
-// Shared server-side Gemini client
+const CANDIDATE_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'] as const;
+
+function isModelUnavailableError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    status === 400 ||
+    status === 404 ||
+    msg.includes('unknown_model') ||
+    msg.includes('not_found') ||
+    msg.includes('no longer available') ||
+    msg.includes('model not found') ||
+    msg.includes('unable to find suitable provider')
+  );
+}
+
+// Shared server-side Gemini client pointing directly to Google's official API
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
+    baseUrl: 'https://generativelanguage.googleapis.com',
     headers: {
       'User-Agent': 'aistudio-build',
     },
@@ -184,41 +201,49 @@ async function createTranscriptWithRetry(
   };
 
   let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.5-flash-lite',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: audioBase64,
+  for (const model of CANDIDATE_MODELS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: audioBase64,
+                  },
                 },
-              },
-              {
-                text: prompt,
-              },
-            ],
+                {
+                  text: prompt,
+                },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction:
+              'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
+            responseMimeType: 'application/json',
+            responseSchema,
           },
-        ],
-        config: {
-          systemInstruction:
-            'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
+        });
 
-      const rawText = response.text ?? '';
-      return parseGeminiTranscript(rawText, durationSec);
-    } catch (err) {
-      lastError = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 700));
+        const rawText = response.text ?? '';
+        return { ...parseGeminiTranscript(rawText, durationSec), modelUsed: model };
+      } catch (err) {
+        lastError = err;
+        if (isModelUnavailableError(err)) {
+          break; // Immediately move to fallback model
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 700));
+        }
       }
+    }
+    if (lastError && !isModelUnavailableError(lastError)) {
+      throw lastError;
     }
   }
   throw lastError;
@@ -408,7 +433,7 @@ app.post('/api/transcribe', upload.single('audio'), async (req: Request, res: Re
     if (result.error) {
       res.status(422).json({
         error: result.error,
-        details: `model=gemini-3.5-flash-lite, mimeType=${mimeType}, audioBytes=${payloadBytes}`,
+        details: `model=${result.modelUsed}, mimeType=${mimeType}, audioBytes=${payloadBytes}`,
       });
       return;
     }
@@ -417,6 +442,7 @@ app.post('/api/transcribe', upload.single('audio'), async (req: Request, res: Re
       words: result.words,
       duration: detectedDuration ?? null,
       audioBytes: payloadBytes,
+      modelUsed: result.modelUsed,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

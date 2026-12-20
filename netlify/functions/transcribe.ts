@@ -3,7 +3,21 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { parseGeminiTranscript } from '../../src/utils/captions';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB limit for compressed mono audio
-const MODEL_NAME = 'gemini-2.5-flash';
+const CANDIDATE_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'] as const;
+
+function isModelUnavailableError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    status === 400 ||
+    status === 404 ||
+    msg.includes('unknown_model') ||
+    msg.includes('not_found') ||
+    msg.includes('no longer available') ||
+    msg.includes('model not found') ||
+    msg.includes('unable to find suitable provider')
+  );
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -140,6 +154,7 @@ export default async function handler(req: Request, _context: Context): Promise<
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
+      baseUrl: 'https://generativelanguage.googleapis.com',
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -180,39 +195,60 @@ export default async function handler(req: Request, _context: Context): Promise<
   };
 
   try {
-    const response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: [
-        {
-          role: 'user',
-          parts: [
+    let lastModelErr: unknown = null;
+    let rawText = '';
+    let modelUsed: string = CANDIDATE_MODELS[0];
+
+    for (const model of CANDIDATE_MODELS) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
             {
-              inlineData: {
-                mimeType,
-                data: audioBase64,
-              },
-            },
-            {
-              text: prompt,
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: audioBase64,
+                  },
+                },
+                {
+                  text: prompt,
+                },
+              ],
             },
           ],
-        },
-      ],
-      config: {
-        systemInstruction:
-          'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
-        responseMimeType: 'application/json',
-        responseSchema,
-      },
-    });
+          config: {
+            systemInstruction:
+              'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
 
-    const rawText = response.text ?? '';
+        rawText = response.text ?? '';
+        modelUsed = model;
+        lastModelErr = null;
+        break;
+      } catch (err) {
+        lastModelErr = err;
+        if (!isModelUnavailableError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (lastModelErr) {
+      throw lastModelErr;
+    }
+
     const result = parseGeminiTranscript(rawText, durationSec);
     if (result.error) {
       return jsonResponse(
         {
           error: result.error,
-          details: `model=${MODEL_NAME}, mimeType=${mimeType}, audioBytes=${payloadBytes}`,
+          details: `model=${modelUsed}, mimeType=${mimeType}, audioBytes=${payloadBytes}`,
         },
         422
       );
@@ -222,6 +258,7 @@ export default async function handler(req: Request, _context: Context): Promise<
       words: result.words,
       duration: durationSec ?? null,
       audioBytes: payloadBytes,
+      modelUsed,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -98,6 +98,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const optimizeAttemptedRef = useRef<boolean>(false);
+  const posterSeekDoneRef = useRef<boolean>(false);
   const exportAbortRef = useRef<AbortController | null>(null);
   const playbackAnchorRef = useRef<{ wallStart: number; mediaStart: number } | null>(null);
 
@@ -266,6 +267,7 @@ export default function App() {
         return;
       }
       optimizeAttemptedRef.current = true;
+      posterSeekDoneRef.current = false;
       setMediaError(null);
       setIsOptimizing(true);
       setOptimizeProgress(3);
@@ -379,6 +381,7 @@ export default function App() {
       setTranscribeErrorDetails(null);
       setExportState(INITIAL_EXPORT_STATE);
       optimizeAttemptedRef.current = false;
+      posterSeekDoneRef.current = false;
 
       if (previewVideoUrl) {
         URL.revokeObjectURL(previewVideoUrl);
@@ -597,7 +600,7 @@ export default function App() {
           src={previewVideoUrl}
           playsInline
           preload="auto"
-          className="pointer-events-none fixed h-px w-px opacity-0"
+          className="pointer-events-none fixed top-0 left-0 h-4 w-4 opacity-[0.001]"
           onLoadedMetadata={(e) => {
             const el = e.currentTarget;
             if (el.videoWidth === 0 || el.videoHeight === 0) {
@@ -607,9 +610,11 @@ export default function App() {
               }
               return;
             }
+            const safeDur =
+              Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 1;
             setVideoInfo((prev) => ({
               ...prev,
-              duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : prev.duration,
+              duration: safeDur,
               width: el.videoWidth || prev.width,
               height: el.videoHeight || prev.height,
             }));
@@ -619,6 +624,16 @@ export default function App() {
             } else {
               setFitMode('cover');
             }
+            // Seek to 0.1s once so mobile & desktop immediately decode a clear cover frame
+            if (!posterSeekDoneRef.current) {
+              posterSeekDoneRef.current = true;
+              const targetSeek = Math.min(0.1, safeDur * 0.5);
+              try {
+                el.currentTime = targetSeek;
+              } catch {
+                // Ignore if media isn't seekable yet
+              }
+            }
             setMediaReadyVersion((v) => v + 1);
           }}
           onLoadedData={(e) => {
@@ -627,6 +642,20 @@ export default function App() {
               runBrowserOptimization(videoFile, 'Empty decoded frame');
               return;
             }
+            if (!posterSeekDoneRef.current && Number.isFinite(el.duration) && el.duration > 0) {
+              posterSeekDoneRef.current = true;
+              try {
+                el.currentTime = Math.min(0.1, el.duration * 0.5);
+              } catch {
+                // Ignore seek failures
+              }
+            }
+            setMediaReadyVersion((v) => v + 1);
+          }}
+          onCanPlay={() => {
+            setMediaReadyVersion((v) => v + 1);
+          }}
+          onSeeked={() => {
             setMediaReadyVersion((v) => v + 1);
           }}
           onError={handleVideoElementError}

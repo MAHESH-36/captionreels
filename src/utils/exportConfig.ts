@@ -1,8 +1,7 @@
 export const H264_CODEC_CANDIDATES = [
-  'avc1.4d0032', // Main Profile Level 5.0 (broad Android/desktop 1080p support)
-  'avc1.42002a', // Baseline Profile Level 4.2 (1080p30/60)
-  'avc1.64002a', // High Profile Level 4.2 (sharp quality at 1080p)
-  'avc1.42E01E', // Constrained Baseline Level 3.0 (maximum compatibility fallback)
+  'avc1.64002a', // High Profile Level 4.2 (crisp 1080x1920)
+  'avc1.4d002a', // Main Profile Level 4.2 (broad Android/desktop support)
+  'avc1.42002a', // Baseline Profile Level 4.2 (high compatibility fallback)
 ] as const;
 
 /**
@@ -15,9 +14,9 @@ export function ensureEvenDimension(value: number): number {
 }
 
 /**
- * Builds ordered WebCodecs H.264 VideoEncoder configs using latencyMode: "quality"
- * (mobile Android hardware encoders frequently reject "realtime" at 1080x1920).
- * Falls back gracefully from prefer-hardware -> no-preference -> prefer-software -> minimal config.
+ * Builds the single ordered WebCodecs H.264 probe list:
+ * checks prefer-hardware across High -> Main -> Baseline first,
+ * then falls back to no-preference ONCE before frame 0.
  */
 export function buildVideoEncoderConfigs(
   rawWidth: number,
@@ -29,13 +28,7 @@ export function buildVideoEncoderConfigs(
   const height = ensureEvenDimension(rawHeight);
   const configs: VideoEncoderConfig[] = [];
 
-  const accelerationOrder: HardwareAcceleration[] = [
-    'prefer-hardware',
-    'no-preference',
-    'prefer-software',
-  ];
-
-  for (const hardwareAcceleration of accelerationOrder) {
+  for (const hardwareAcceleration of ['prefer-hardware', 'no-preference'] as const) {
     for (const codec of H264_CODEC_CANDIDATES) {
       configs.push({
         codec,
@@ -47,17 +40,6 @@ export function buildVideoEncoderConfigs(
         latencyMode: 'quality',
       });
     }
-  }
-
-  // Final bare-minimum fallback for engines that reject optional latency/acceleration fields
-  for (const codec of H264_CODEC_CANDIDATES) {
-    configs.push({
-      codec,
-      width,
-      height,
-      bitrate,
-      framerate: fps,
-    });
   }
 
   return configs;
@@ -77,7 +59,7 @@ export function formatExportError(err: unknown): string {
 }
 
 /**
- * Guards an async encoder operation (like VideoEncoder/AudioEncoder flush) against hanging forever.
+ * Guards an async encoder flush with Promise.race against hanging indefinitely.
  */
 export async function withTimeout<T>(
   promise: Promise<T>,

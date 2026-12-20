@@ -118,11 +118,7 @@ export function ExportTab({
             className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-extrabold text-[#042317] shadow-lg shadow-emerald-950/50 transition-transform active:scale-[0.98] hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             <Download className="h-5 w-5 shrink-0 stroke-[2.5]" aria-hidden="true" />
-            <span>
-              {exportState.filename.endsWith('.webm')
-                ? 'Download Ready — Tap to Save Video'
-                : 'Download Ready — Tap to Save MP4'}
-            </span>
+            <span>Tap to Save MP4</span>
           </a>
 
           <p className="text-center text-[11px] text-[#A1A1AA]">

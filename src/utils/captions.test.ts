@@ -208,22 +208,21 @@ test('buildVideoEncoderConfigs enforces even dimensions, latencyMode quality, an
   assert.equal(ensureEvenDimension(1), 2);
 
   const configs = buildVideoEncoderConfigs(1081, 1921, 30, 8_000_000);
-  assert.equal(configs.length, H264_CODEC_CANDIDATES.length * 4);
+  assert.equal(configs.length, H264_CODEC_CANDIDATES.length * 2);
 
   for (const cfg of configs) {
     assert.equal(cfg.width % 2, 0);
     assert.equal(cfg.height % 2, 0);
-    if (cfg.latencyMode !== undefined) {
-      assert.equal(cfg.latencyMode, 'quality');
-    }
+    assert.equal(cfg.latencyMode, 'quality');
   }
 
-  // First codec block prefers hardware; next prefers no-preference; third prefers software
-  assert.equal(configs[0].codec, 'avc1.4d0032');
+  // First 3 prefer hardware (High, Main, Baseline); next 3 use no-preference
+  assert.deepEqual(
+    configs.slice(0, 3).map((c) => c.codec),
+    ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a']
+  );
   assert.equal(configs[0].hardwareAcceleration, 'prefer-hardware');
-  assert.equal(configs[4].hardwareAcceleration, 'no-preference');
-  assert.equal(configs[8].hardwareAcceleration, 'prefer-software');
-  assert.equal(configs[12].hardwareAcceleration, undefined);
+  assert.equal(configs[3].hardwareAcceleration, 'no-preference');
 
   assert.equal(formatExportError(new Error('Unsupported profile')), 'Unsupported profile');
 });

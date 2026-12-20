@@ -100,7 +100,7 @@ export function ExportTab({
           <div className="flex items-center gap-2 text-[#D4F82A]">
             <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
             <div>
-              <p className="text-sm font-bold text-white">Video ready — no watermark</p>
+              <p className="text-sm font-bold text-white">Download started — no watermark</p>
               <p className="text-[11px] text-[#A1A1AA]">
                 {exportState.engineLabel}
                 {exportState.sizeBytes ? ` · ${formatMb(exportState.sizeBytes)}` : ''}

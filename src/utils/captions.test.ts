@@ -13,6 +13,8 @@ import {
   validateVideoFile,
   wrapWordsToWidth,
 } from './captions';
+import { computeCaptionCacheKey, getCaptionAnimationDuration } from './captionCache';
+import { createStyleFromPreset } from './presets';
 
 test('validateVideoFile accepts mobile .mov/.mp4/.m4v/.3gp with empty MIME type', () => {
   const iosMov = validateVideoFile({ name: 'IMG_4821.MOV', type: '', size: 1024000 });
@@ -158,4 +160,37 @@ test('computeFitRect and clampSafeZoneY keep geometry bounded', () => {
   assert.equal(clampSafeZoneY(0.01), 0.18);
   assert.equal(clampSafeZoneY(0.99), 0.78);
   assert.equal(formatTimecode(65.4), '1:05.4');
+});
+
+test('computeCaptionCacheKey reuses settled frames and invalidates on change', () => {
+  const words = repairTimestamps([
+    { word: 'Fast', start: 0.0, end: 0.6 },
+    { word: 'export', start: 0.62, end: 1.2 },
+  ]);
+  const lines = groupWordsIntoLines(words, 3);
+  const hormozi = createStyleFromPreset('hormozi');
+  const minimal = createStyleFromPreset('minimal');
+
+  assert.equal(computeCaptionCacheKey(null, 0, hormozi, 0.2), null);
+  assert.equal(getCaptionAnimationDuration('minimal'), 0);
+
+  // During Hormozi pop entrance (< 0.18s), animation buckets change
+  const early = computeCaptionCacheKey(lines[0], 0, hormozi, 0.01);
+  const mid = computeCaptionCacheKey(lines[0], 0, hormozi, 0.09);
+  assert.notEqual(early, mid);
+
+  // After entrance settles (>= 0.18s), cache key stays identical for instant blit
+  const settled1 = computeCaptionCacheKey(lines[0], 0, hormozi, 0.25);
+  const settled2 = computeCaptionCacheKey(lines[0], 0, hormozi, 0.55);
+  assert.equal(settled1, settled2);
+
+  // Active word switch invalidates cache
+  const nextWord = computeCaptionCacheKey(lines[0], 1, hormozi, 0.9);
+  assert.notEqual(settled1, nextWord);
+
+  // Minimal preset has zero entrance animation (cache hit immediately)
+  assert.equal(
+    computeCaptionCacheKey(lines[0], 0, minimal, 0.01),
+    computeCaptionCacheKey(lines[0], 0, minimal, 0.5)
+  );
 });

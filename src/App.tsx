@@ -301,7 +301,7 @@ export default function App() {
       setIsTranscribing(true);
       setTranscribeError(null);
       setTranscribeErrorDetails(null);
-      setTranscribeStatus('Extracting lightweight audio track...');
+      setTranscribeStatus('Extracting audio...');
 
       let audioSizeKb = 0;
       let audioMime = 'audio/mp3';
@@ -316,7 +316,7 @@ export default function App() {
         extractMethod = extracted.method;
         const dur = extracted.duration ?? knownDuration ?? undefined;
 
-        setTranscribeStatus(`Sending ${audioSizeKb} KB audio for AI captions...`);
+        setTranscribeStatus('Generating captions...');
         const form = new FormData();
         form.append('audio', extracted.blob, extracted.filename);
         if (dur && Number.isFinite(dur)) {
@@ -502,12 +502,21 @@ export default function App() {
       setExportState({
         status: 'done',
         progress: 100,
-        message: 'Ready to save!',
+        message: 'Download started!',
         downloadUrl,
         filename: result.filename,
         engineLabel: result.engineLabel,
         sizeBytes: result.blob.size,
       });
+
+      // Immediately trigger a clean browser download without extra re-encoding delay
+      const anchor = document.createElement('a');
+      anchor.href = downloadUrl;
+      anchor.download = result.filename;
+      anchor.rel = 'noopener';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setExportState(INITIAL_EXPORT_STATE);

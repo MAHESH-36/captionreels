@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   Play,
   Pause,
@@ -11,8 +11,8 @@ import {
 } from 'lucide-react';
 import type { CaptionStyle, CaptionWord, FitMode } from '../types/captions';
 import { CANVAS_HEIGHT, CANVAS_WIDTH } from '../utils/presets';
-import { renderCaptionFrame } from '../utils/canvasRenderer';
-import { formatTimecode } from '../utils/captions';
+import { CaptionOverlayCache, renderCaptionFrame } from '../utils/canvasRenderer';
+import { formatTimecode, groupWordsIntoLines } from '../utils/captions';
 
 interface PreviewStageProps {
   sourceKind: 'demo' | 'upload';
@@ -64,6 +64,21 @@ export function PreviewStage({
   onResetToDemo,
 }: PreviewStageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCacheRef = useRef<CaptionOverlayCache | null>(null);
+
+  useEffect(() => {
+    const cache = new CaptionOverlayCache(CANVAS_WIDTH, CANVAS_HEIGHT);
+    overlayCacheRef.current = cache;
+    return () => {
+      cache.dispose();
+      overlayCacheRef.current = null;
+    };
+  }, []);
+
+  const preGroupedLines = useMemo(() => {
+    const effectiveWordsPerLine = style.presetId === 'oneword' ? 1 : style.wordsPerLine;
+    return groupWordsIntoLines(words, effectiveWordsPerLine);
+  }, [words, style.presetId, style.wordsPerLine]);
 
   // Paint frame whenever playback time, style, words, media, or guide overlays change
   useEffect(() => {
@@ -101,6 +116,8 @@ export function PreviewStage({
       isDemoPoster: sourceKind === 'demo',
       fitMode,
       words,
+      preGroupedLines,
+      overlayCache: overlayCacheRef.current ?? undefined,
       style,
       currentTime,
       duration,
@@ -111,6 +128,7 @@ export function PreviewStage({
     videoRef,
     demoImage,
     words,
+    preGroupedLines,
     style,
     fitMode,
     currentTime,

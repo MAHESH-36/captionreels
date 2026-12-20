@@ -3,7 +3,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { parseGeminiTranscript } from '../../src/utils/captions';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB limit for compressed mono audio
-const CANDIDATE_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'] as const;
+const CANDIDATE_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'] as const;
 
 function isModelUnavailableError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;

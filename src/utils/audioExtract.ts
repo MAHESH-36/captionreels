@@ -102,7 +102,7 @@ export async function extractAudioForTranscription(
   file: File,
   onStatus?: (message: string, progressPct?: number) => void
 ): Promise<ExtractedAudioResult> {
-  onStatus?.('Extracting audio track locally...', 12);
+  onStatus?.('Extracting audio...', 12);
 
   // Fast path: Web Audio OfflineAudioContext
   try {
@@ -119,12 +119,12 @@ export async function extractAudioForTranscription(
     }
 
     // WAV exceeds 1.9 MB — compress ONLY the lightweight WAV into mono 16kHz MP3
-    onStatus?.('Compressing audio under 2 MB...', 35);
+    onStatus?.('Extracting audio...', 35);
     const compressed = await extractCompressedAudioWithFfmpeg(
       wavBlob,
       'audio.wav',
       TARGET_MAX_AUDIO_BYTES,
-      (pct, msg) => onStatus?.(msg, pct)
+      (pct) => onStatus?.('Extracting audio...', pct)
     );
     return {
       blob: compressed.blob,
@@ -138,12 +138,12 @@ export async function extractAudioForTranscription(
     // Fall through to direct ffmpeg.wasm extraction (handles HEVC .MOV, .3gp, etc.)
   }
 
-  onStatus?.('Extracting compressed MP3 audio...', 25);
+  onStatus?.('Extracting audio...', 25);
   const compressed = await extractCompressedAudioWithFfmpeg(
     file,
     file.name,
     TARGET_MAX_AUDIO_BYTES,
-    (pct, msg) => onStatus?.(msg, pct)
+    (pct) => onStatus?.('Extracting audio...', pct)
   );
   return {
     blob: compressed.blob,

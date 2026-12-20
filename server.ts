@@ -123,7 +123,7 @@ const upload = multer({
   },
 });
 
-const CANDIDATE_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'] as const;
+const CANDIDATE_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'] as const;
 
 function isModelUnavailableError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
@@ -358,7 +358,7 @@ app.post('/api/preview-proxy', upload.single('video'), async (req: Request, res:
   }
 });
 
-// Transcribe lightweight extracted audio (<2MB mono 16kHz MP3/WAV) via gemini-2.5-flash
+// Transcribe lightweight extracted audio (<2MB mono 16kHz MP3/WAV) via gemini-3.5-flash-lite
 app.post('/api/transcribe', upload.single('audio'), async (req: Request, res: Response) => {
   const file = req.file;
   const jsonAudioBase64 =

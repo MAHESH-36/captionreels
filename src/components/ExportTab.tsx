@@ -94,14 +94,17 @@ export function ExportTab({
         </div>
       )}
 
-      {/* Completed state with direct Save Video (.MP4) button */}
+      {/* Completed state with prominent green Download Ready button for mobile Chrome */}
       {exportState.status === 'done' && exportState.downloadUrl && (
-        <div className="space-y-3 rounded-2xl bg-[#171c12] p-4 ring-1 ring-[#D4F82A]/40">
-          <div className="flex items-center gap-2 text-[#D4F82A]">
+        <div
+          className="space-y-3 rounded-2xl bg-[#071f15] p-4 ring-1 ring-emerald-400/50"
+          data-testid="export-ready-card"
+        >
+          <div className="flex items-center gap-2 text-emerald-400">
             <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
             <div>
-              <p className="text-sm font-bold text-white">Download started — no watermark</p>
-              <p className="text-[11px] text-[#A1A1AA]">
+              <p className="text-sm font-bold text-white">Your video is ready — no watermark</p>
+              <p className="text-[11px] text-emerald-200/80">
                 {exportState.engineLabel}
                 {exportState.sizeBytes ? ` · ${formatMb(exportState.sizeBytes)}` : ''}
               </p>
@@ -111,11 +114,20 @@ export function ExportTab({
           <a
             href={exportState.downloadUrl}
             download={exportState.filename}
-            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#D4F82A] px-4 text-sm font-bold text-[#09090B] transition-transform active:scale-[0.98] hover:bg-[#e1ff57]"
+            data-testid="download-mp4-button"
+            className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-extrabold text-[#042317] shadow-lg shadow-emerald-950/50 transition-transform active:scale-[0.98] hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
-            <Download className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
-            <span>Save Video (.MP4)</span>
+            <Download className="h-5 w-5 shrink-0 stroke-[2.5]" aria-hidden="true" />
+            <span>
+              {exportState.filename.endsWith('.webm')
+                ? 'Download Ready — Tap to Save Video'
+                : 'Download Ready — Tap to Save MP4'}
+            </span>
           </a>
+
+          <p className="text-center text-[11px] text-[#A1A1AA]">
+            Tap above if your browser blocked the automatic download.
+          </p>
 
           <button
             type="button"

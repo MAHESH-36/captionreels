@@ -5,6 +5,7 @@ import {
   buildVideoEncoderConfigs,
   ensureEvenDimension,
   formatExportError,
+  withTimeout,
 } from './exportConfig';
 import { CANVAS_HEIGHT, CANVAS_WIDTH } from './presets';
 import { CaptionOverlayCache, renderCaptionFrame } from './canvasRenderer';
@@ -172,9 +173,13 @@ async function encodeAudioTrack(
 ): Promise<void> {
   const channels = audioConfig.numberOfChannels;
   let encoderError: Error | null = null;
+  let emittedAudioChunks = 0;
 
   const audioEncoder = new AudioEncoder({
-    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    output: (chunk, meta) => {
+      emittedAudioChunks++;
+      muxer.addAudioChunk(chunk, meta);
+    },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
     },
@@ -211,7 +216,12 @@ async function encodeAudioTrack(
       }
     }
 
-    await audioEncoder.flush();
+    try {
+      await withTimeout(audioEncoder.flush(), 8000, 'Audio encoder flush');
+    } catch (flushErr) {
+      // If chunks were already muxed, proceed to finalize instead of hanging forever
+      if (emittedAudioChunks === 0) throw flushErr;
+    }
     if (encoderError) throw encoderError;
   } finally {
     if (audioEncoder.state !== 'closed') {
@@ -318,8 +328,12 @@ async function exportWithWebCodecsConfig(
   });
 
   let encoderError: Error | null = null;
+  let emittedVideoChunks = 0;
   const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    output: (chunk, meta) => {
+      emittedVideoChunks++;
+      muxer.addVideoChunk(chunk, meta);
+    },
     error: (err) => {
       encoderError = err instanceof Error ? err : new Error(String(err));
     },
@@ -560,9 +574,20 @@ async function exportWithWebCodecsConfig(
       throw new Error('No video frames were decoded during export.');
     }
 
-    await videoEncoder.flush();
+    try {
+      await withTimeout(videoEncoder.flush(), 10_000, 'Video encoder flush');
+    } catch (flushErr) {
+      // Only proceed if at least one encoded video chunk reached mp4-muxer
+      if (emittedVideoChunks === 0) throw flushErr;
+    }
     if (encoderError) throw encoderError;
-    videoEncoder.close();
+    if (videoEncoder.state !== 'closed') {
+      videoEncoder.close();
+    }
+
+    if (emittedVideoChunks === 0) {
+      throw new Error('Video encoder produced no output chunks.');
+    }
 
     if (hasAudio && audioBuffer && audioConfig) {
       onProgress(89, 'muxing', 'Adding original quality audio...');
@@ -570,6 +595,8 @@ async function exportWithWebCodecsConfig(
     }
 
     onProgress(97, 'muxing', 'Finalizing watermark-free MP4...');
+    // Yield one macrotask so the browser paints 97% cleanly before synchronous ArrayBufferTarget finalization
+    await new Promise<void>((r) => setTimeout(r, 0));
     muxer.finalize();
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
 
@@ -597,9 +624,9 @@ async function exportWithWebCodecsConfig(
 
 /**
  * Fallback export pipeline when WebCodecs cannot encode H.264 on a device:
- * 1. Tries native browser MediaRecorder MP4 recording directly (zero server needed on modern Android/iOS).
- * 2. Otherwise records high-bitrate WebM and requests /api/remux-mp4 (Express server w/ ffmpeg).
- * Surfaces the exact underlying error message from WebCodecs and/or the fallback.
+ * 1. Tries native browser MediaRecorder MP4 recording directly (zero server upload needed).
+ * 2. Otherwise saves the recorded WebM locally in the browser — never uploads to a backend endpoint.
+ * Surfaces the exact underlying error message from WebCodecs if MediaRecorder is unavailable.
  */
 async function exportWithMediaRecorderFallback(
   params: ExportVideoParams,
@@ -607,7 +634,6 @@ async function exportWithMediaRecorderFallback(
 ): Promise<ExportResult> {
   const {
     sourceKind,
-    videoFile,
     demoImage,
     previewVideoUrl,
     fitMode,
@@ -773,41 +799,22 @@ async function exportWithMediaRecorderFallback(
     recorder.stop();
     const recordedBlob = await stopPromise;
 
+    onProgress(97, 'muxing', 'Finalizing local video file...');
+    await new Promise<void>((r) => setTimeout(r, 0));
+
+    // Strictly 100% client-side finalization — NEVER uploads video to /api/remux-mp4
     if (isNativeMp4) {
       return {
         blob: new Blob([recordedBlob], { type: 'video/mp4' }),
         filename: 'captionreel-9x16.mp4',
-        engineLabel: `MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT} · Recorder`,
+        engineLabel: `MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT} · Local`,
       };
     }
 
-    onProgress(84, 'muxing', 'Finalizing full 1080p H.264 MP4...');
-
-    const form = new FormData();
-    form.append('video', recordedBlob, 'rendered.webm');
-    if (sourceKind === 'upload' && videoFile) {
-      form.append('audio', videoFile, videoFile.name);
-    }
-
-    const res = await fetch('/api/remux-mp4', {
-      method: 'POST',
-      body: form,
-      signal,
-    });
-
-    if (!res.ok) {
-      const data = (await res.json().catch(() => ({}))) as { error?: string; details?: string };
-      const remuxDetail = data.error || data.details || `HTTP ${res.status}`;
-      throw new Error(
-        `Export failed — WebCodecs: ${webCodecsFailureSummary} | Remux: ${remuxDetail}`
-      );
-    }
-
-    const mp4Blob = await res.blob();
     return {
-      blob: mp4Blob,
-      filename: 'captionreel-9x16.mp4',
-      engineLabel: `H.264 MP4 · ${EXPORT_WIDTH}×${EXPORT_HEIGHT}`,
+      blob: recordedBlob,
+      filename: 'captionreel-9x16.webm',
+      engineLabel: `WebM · ${EXPORT_WIDTH}×${EXPORT_HEIGHT} · Local`,
     };
   } finally {
     overlayCache.dispose();

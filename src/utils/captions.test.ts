@@ -19,6 +19,7 @@ import {
   buildVideoEncoderConfigs,
   ensureEvenDimension,
   formatExportError,
+  withTimeout,
 } from './exportConfig';
 import { createStyleFromPreset } from './presets';
 
@@ -225,4 +226,14 @@ test('buildVideoEncoderConfigs enforces even dimensions, latencyMode quality, an
   assert.equal(configs[12].hardwareAcceleration, undefined);
 
   assert.equal(formatExportError(new Error('Unsupported profile')), 'Unsupported profile');
+});
+
+test('withTimeout resolves fast promises and rejects stalled operations', async () => {
+  const fast = await withTimeout(Promise.resolve('ok'), 200, 'Fast op');
+  assert.equal(fast, 'ok');
+
+  await assert.rejects(
+    () => withTimeout(new Promise(() => {}), 30, 'Video encoder flush'),
+    /Video encoder flush timed out/
+  );
 });

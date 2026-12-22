@@ -96,3 +96,33 @@ export async function withTimeout<T>(
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+export const DEFAULT_VIDEO_COLOR_SPACE: VideoColorSpaceInit = {
+  primaries: 'bt709',
+  transfer: 'bt709',
+  matrix: 'bt709',
+  fullRange: false,
+};
+
+/**
+ * Safely sanitizes WebCodecs EncodedVideoChunkMetadata before passing to mp4-muxer,
+ * preventing Android Chrome crashes like "Cannot read properties of null (reading 'colorSpace')".
+ */
+export function sanitizeVideoChunkMetadata(
+  meta?: EncodedVideoChunkMetadata | null
+): EncodedVideoChunkMetadata | undefined {
+  if (!meta?.decoderConfig) {
+    return undefined;
+  }
+  const colorSpace = meta.decoderConfig.colorSpace;
+  return {
+    ...meta,
+    decoderConfig: {
+      ...meta.decoderConfig,
+      colorSpace:
+        colorSpace && typeof colorSpace === 'object'
+          ? colorSpace
+          : DEFAULT_VIDEO_COLOR_SPACE,
+    },
+  };
+}

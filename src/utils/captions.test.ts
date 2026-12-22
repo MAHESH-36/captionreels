@@ -15,6 +15,7 @@ import {
 } from './captions';
 import { computeCaptionCacheKey, getCaptionAnimationDuration } from './captionCache';
 import {
+  DEFAULT_VIDEO_COLOR_SPACE,
   EXPORT_AUDIO_BITRATE,
   EXPORT_AUDIO_CHANNELS,
   EXPORT_AUDIO_SAMPLE_RATE,
@@ -23,6 +24,7 @@ import {
   ensureEvenDimension,
   formatExportError,
   nextMonotonicTimestampUs,
+  sanitizeVideoChunkMetadata,
   withTimeout,
 } from './exportConfig';
 import {
@@ -320,4 +322,32 @@ test('runWithModelFallback follows exact model order with 800ms/1600ms backoff o
     /API_KEY_INVALID/
   );
   assert.deepEqual(authCalls, ['gemini-3.5-flash-lite']);
+});
+
+test('sanitizeVideoChunkMetadata guards null meta, decoderConfig, and colorSpace', () => {
+  assert.equal(sanitizeVideoChunkMetadata(undefined), undefined);
+  assert.equal(sanitizeVideoChunkMetadata(null), undefined);
+  assert.equal(sanitizeVideoChunkMetadata({} as EncodedVideoChunkMetadata), undefined);
+
+  const nullColorSpace = sanitizeVideoChunkMetadata({
+    decoderConfig: {
+      codec: 'avc1.64002a',
+      colorSpace: null as unknown as VideoColorSpaceInit,
+    },
+  });
+  assert.deepEqual(nullColorSpace?.decoderConfig?.colorSpace, DEFAULT_VIDEO_COLOR_SPACE);
+
+  const customColorSpace: VideoColorSpaceInit = {
+    primaries: 'smpte170m',
+    transfer: 'iec61966-2-1',
+    matrix: 'bt470bg',
+    fullRange: true,
+  };
+  const preserved = sanitizeVideoChunkMetadata({
+    decoderConfig: {
+      codec: 'avc1.64002a',
+      colorSpace: customColorSpace,
+    },
+  });
+  assert.deepEqual(preserved?.decoderConfig?.colorSpace, customColorSpace);
 });

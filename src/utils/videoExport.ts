@@ -9,6 +9,7 @@ import {
   ensureEvenDimension,
   formatExportError,
   nextMonotonicTimestampUs,
+  sanitizeVideoChunkMetadata,
   withTimeout,
 } from './exportConfig';
 import { CANVAS_HEIGHT, CANVAS_WIDTH } from './presets';
@@ -232,7 +233,7 @@ async function selectAudioConfig48kStereo(): Promise<AudioEncoderConfig | null> 
  * - Drops/skips enqueue only when encodeQueueSize > 5 and immediately calls frame.close().
  * - Decodes & encodes source audio at 48kHz stereo 128kbps AAC (gracefully skipped if silent/unsupported).
  */
-export async function exportCaptionedVideo(params: ExportVideoParams): Promise<ExportResult> {
+async function exportWithWebCodecs(params: ExportVideoParams): Promise<ExportResult> {
   const {
     sourceKind,
     videoFile,
@@ -299,8 +300,14 @@ export async function exportCaptionedVideo(params: ExportVideoParams): Promise<E
   let emittedVideoChunks = 0;
   const videoEncoder = new VideoEncoder({
     output: (chunk, meta) => {
-      emittedVideoChunks++;
-      muxer.addVideoChunk(chunk, meta);
+      try {
+        const safeMeta = sanitizeVideoChunkMetadata(meta);
+        emittedVideoChunks++;
+        muxer.addVideoChunk(chunk, safeMeta);
+      } catch (muxErr) {
+        videoEncoderError =
+          muxErr instanceof Error ? muxErr : new Error(formatExportError(muxErr));
+      }
     },
     error: (err) => {
       videoEncoderError = err instanceof Error ? err : new Error(formatExportError(err));
@@ -589,5 +596,256 @@ export async function exportCaptionedVideo(params: ExportVideoParams): Promise<E
     if (videoEncoder.state !== 'closed') videoEncoder.close();
     if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
     disposeExportVideo(hiddenVideo);
+  }
+}
+
+/**
+ * Automatic zero-crash fallback using native canvas.captureStream(30) +
+ * AudioContext.createMediaElementSource + MediaRecorder (video/mp4;codecs=avc1 or video/webm).
+ */
+async function exportWithNativeMediaRecorder(params: ExportVideoParams): Promise<ExportResult> {
+  const {
+    sourceKind,
+    demoImage,
+    previewVideoUrl,
+    fitMode,
+    words,
+    style,
+    duration,
+    signal,
+    onProgress,
+  } = params;
+
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('Export is not supported in this browser (WebCodecs and MediaRecorder unavailable).');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = EXPORT_WIDTH;
+  canvas.height = EXPORT_HEIGHT;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    throw new Error('Could not initialize 1080×1920 export canvas.');
+  }
+
+  const overlayCache = new CaptionOverlayCache(EXPORT_WIDTH, EXPORT_HEIGHT);
+  const effectiveWordsPerLine = style.presetId === 'oneword' ? 1 : style.wordsPerLine;
+  const preGroupedLines = groupWordsIntoLines(words, effectiveWordsPerLine);
+
+  const hiddenVideo =
+    sourceKind === 'upload' && previewVideoUrl
+      ? await createSequentialExportVideo(previewVideoUrl)
+      : null;
+
+  const targetDuration =
+    hiddenVideo && Number.isFinite(hiddenVideo.duration) && hiddenVideo.duration > 0
+      ? hiddenVideo.duration
+      : Math.max(0.1, duration);
+
+  const mimeCandidates = [
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  const preferredMime =
+    mimeCandidates.find((m) => {
+      try {
+        return MediaRecorder.isTypeSupported(m);
+      } catch {
+        return false;
+      }
+    }) ?? 'video/webm';
+  const isMp4 = preferredMime.startsWith('video/mp4');
+
+  const stream = canvas.captureStream(EXPORT_FPS);
+  let audioCtx: AudioContext | null = null;
+
+  // Capture source audio cleanly via AudioContext.createMediaElementSource without playing through speakers
+  if (hiddenVideo) {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        audioCtx = new AudioCtx();
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume().catch(() => {});
+        }
+        hiddenVideo.muted = false;
+        const sourceNode = audioCtx.createMediaElementSource(hiddenVideo);
+        const destNode = audioCtx.createMediaStreamDestination();
+        sourceNode.connect(destNode);
+        const audioTrack = destNode.stream.getAudioTracks()[0];
+        if (audioTrack) {
+          stream.addTrack(audioTrack);
+        }
+      }
+    } catch {
+      hiddenVideo.muted = true;
+    }
+  }
+
+  const recorder = new MediaRecorder(stream, {
+    mimeType: preferredMime,
+    videoBitsPerSecond: EXPORT_VIDEO_BITRATE,
+  });
+
+  const chunks: BlobPart[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const stopPromise = new Promise<Blob>((resolve, reject) => {
+    recorder.onstop = () => resolve(new Blob(chunks, { type: isMp4 ? 'video/mp4' : preferredMime }));
+    recorder.onerror = (ev) => {
+      const recErr = (ev as unknown as { error?: Error })?.error;
+      reject(new Error(`MediaRecorder failed: ${formatExportError(recErr ?? 'unknown')}`));
+    };
+  });
+
+  try {
+    recorder.start(250);
+    const startWall = performance.now();
+
+    if (hiddenVideo) {
+      try {
+        await hiddenVideo.play();
+      } catch {
+        // Retry muted if browser blocked unmuted programmatic play
+        hiddenVideo.muted = true;
+        await hiddenVideo.play().catch(() => {});
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let rvfcHandle: number | null = null;
+      let rafHandle: number | null = null;
+      let safetyTimer: number | null = null;
+
+      const finish = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (safetyTimer !== null) window.clearTimeout(safetyTimer);
+        if (rvfcHandle !== null && hiddenVideo?.cancelVideoFrameCallback) {
+          hiddenVideo.cancelVideoFrameCallback(rvfcHandle);
+        }
+        if (rafHandle !== null) cancelAnimationFrame(rafHandle);
+        hiddenVideo?.removeEventListener('ended', onEnded);
+        signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => finish(new DOMException('Export cancelled', 'AbortError'));
+      const onEnded = () => finish();
+
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      hiddenVideo?.addEventListener('ended', onEnded, { once: true });
+      safetyTimer = window.setTimeout(() => finish(), Math.ceil((targetDuration + 15) * 1000));
+
+      const step = (timeSec: number) => {
+        if (settled) return;
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        const currentSec = Math.max(0, Math.min(targetDuration, timeSec));
+
+        renderCaptionFrame({
+          ctx,
+          source: sourceKind === 'demo' ? demoImage : hiddenVideo,
+          sourceWidth:
+            sourceKind === 'demo'
+              ? demoImage?.naturalWidth || EXPORT_WIDTH
+              : hiddenVideo?.videoWidth || EXPORT_WIDTH,
+          sourceHeight:
+            sourceKind === 'demo'
+              ? demoImage?.naturalHeight || EXPORT_HEIGHT
+              : hiddenVideo?.videoHeight || EXPORT_HEIGHT,
+          isDemoPoster: sourceKind === 'demo',
+          fitMode,
+          words,
+          preGroupedLines,
+          overlayCache,
+          style,
+          currentTime: currentSec,
+          duration: targetDuration,
+          showSafeZoneGuides: false,
+        });
+
+        const pct = Math.min(97, Math.round((currentSec / Math.max(0.1, targetDuration)) * 97));
+        onProgress(
+          pct,
+          'rendering',
+          `Encoding 1080p (${currentSec.toFixed(1)}s / ${targetDuration.toFixed(1)}s)`
+        );
+
+        if (currentSec >= targetDuration - 0.02 || hiddenVideo?.ended) {
+          finish();
+          return;
+        }
+
+        if (hiddenVideo && typeof hiddenVideo.requestVideoFrameCallback === 'function') {
+          rvfcHandle = hiddenVideo.requestVideoFrameCallback((_now, meta) => {
+            step(meta?.mediaTime ?? hiddenVideo.currentTime);
+          });
+        } else {
+          rafHandle = requestAnimationFrame(() => {
+            step(hiddenVideo ? hiddenVideo.currentTime : (performance.now() - startWall) / 1000);
+          });
+        }
+      };
+
+      if (hiddenVideo && typeof hiddenVideo.requestVideoFrameCallback === 'function') {
+        rvfcHandle = hiddenVideo.requestVideoFrameCallback((_now, meta) => {
+          step(meta?.mediaTime ?? hiddenVideo.currentTime);
+        });
+      } else {
+        step(0);
+      }
+    });
+
+    onProgress(99, 'muxing', 'Finalizing video...');
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    const blob = await stopPromise;
+
+    return {
+      blob,
+      filename: isMp4 ? 'captionreel-9x16.mp4' : 'captionreel-9x16.webm',
+      engineLabel: `${isMp4 ? 'MP4' : 'WebM'} · ${EXPORT_WIDTH}×${EXPORT_HEIGHT}`,
+    };
+  } finally {
+    overlayCache.dispose();
+    if (recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop errors during cleanup
+      }
+    }
+    disposeExportVideo(hiddenVideo);
+    stream.getTracks().forEach((t) => t.stop());
+    await audioCtx?.close().catch(() => {});
+  }
+}
+
+export async function exportCaptionedVideo(params: ExportVideoParams): Promise<ExportResult> {
+  try {
+    return await exportWithWebCodecs(params);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    // Immediate automatic zero-crash fallback to native MediaRecorder on any device error
+    return await exportWithNativeMediaRecorder(params);
   }
 }

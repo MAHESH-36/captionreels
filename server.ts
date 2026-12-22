@@ -11,6 +11,10 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { parseGeminiTranscript } from './src/utils/captions.ts';
+import {
+  TRANSCRIBE_FALLBACK_MODELS,
+  runWithModelFallback,
+} from './src/utils/transcribeRetry.ts';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -123,21 +127,7 @@ const upload = multer({
   },
 });
 
-const CANDIDATE_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'] as const;
-
-function isModelUnavailableError(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    status === 400 ||
-    status === 404 ||
-    msg.includes('unknown_model') ||
-    msg.includes('not_found') ||
-    msg.includes('no longer available') ||
-    msg.includes('model not found') ||
-    msg.includes('unable to find suitable provider')
-  );
-}
+// Shared resilient fallback chain is defined in ./src/utils/transcribeRetry.ts
 
 // Shared server-side Gemini client pointing directly to Google's official API
 const ai = new GoogleGenAI({
@@ -200,53 +190,39 @@ async function createTranscriptWithRetry(
     required: ['words'],
   };
 
-  let lastError: unknown;
-  for (const model of CANDIDATE_MODELS) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  inlineData: {
-                    mimeType,
-                    data: audioBase64,
-                  },
+  const { value: rawText, modelUsed } = await runWithModelFallback(
+    TRANSCRIBE_FALLBACK_MODELS,
+    async (model) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: audioBase64,
                 },
-                {
-                  text: prompt,
-                },
-              ],
-            },
-          ],
-          config: {
-            systemInstruction:
-              'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
-            responseMimeType: 'application/json',
-            responseSchema,
+              },
+              {
+                text: prompt,
+              },
+            ],
           },
-        });
+        ],
+        config: {
+          systemInstruction:
+            'You are a precision speech-to-caption aligner for short-form 9:16 vertical videos. Produce strictly monotonic, accurate word-level timestamps in seconds.',
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+      return response.text ?? '';
+    }
+  );
 
-        const rawText = response.text ?? '';
-        return { ...parseGeminiTranscript(rawText, durationSec), modelUsed: model };
-      } catch (err) {
-        lastError = err;
-        if (isModelUnavailableError(err)) {
-          break; // Immediately move to fallback model
-        }
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 700));
-        }
-      }
-    }
-    if (lastError && !isModelUnavailableError(lastError)) {
-      throw lastError;
-    }
-  }
-  throw lastError;
+  return { ...parseGeminiTranscript(rawText, durationSec), modelUsed };
 }
 
 const app = express();

@@ -34,6 +34,7 @@ import {
 import { extractAudioForTranscription } from './utils/audioExtract';
 import { transcodeVideoForBrowser } from './utils/ffmpegClient';
 import { exportCaptionedVideo } from './utils/videoExport';
+import { CLIENT_RETRY_DELAY_MS, isRetryableHttpStatus } from './utils/transcribeRetry';
 
 const STYLE_STORAGE_KEY = 'captionreel:style:v1';
 
@@ -323,24 +324,46 @@ export default function App() {
           form.append('duration', String(dur));
         }
 
-        const res = await fetch('/api/transcribe', {
-          method: 'POST',
-          body: form,
-        });
-        const rawBody = await res.text();
+        let res: Response | null = null;
+        let rawBody = '';
         let data: { words?: CaptionWord[]; error?: string; details?: string } = {};
-        try {
-          data = JSON.parse(rawBody);
-        } catch {
-          data = { error: `Server returned HTTP ${res.status}`, details: rawBody.slice(0, 260) };
+
+        // 1 silent automatic retry after 1.5s for transient network/503/429/5xx errors
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await fetch('/api/transcribe', {
+              method: 'POST',
+              body: form,
+            });
+            rawBody = await res.text();
+            try {
+              data = JSON.parse(rawBody);
+            } catch {
+              data = {
+                error: `Server returned HTTP ${res.status}`,
+                details: rawBody.slice(0, 260),
+              };
+            }
+
+            if (res.ok || !isRetryableHttpStatus(res.status) || attempt === 1) {
+              break;
+            }
+          } catch (fetchErr) {
+            if (attempt === 1) {
+              throw fetchErr;
+            }
+          }
+          await new Promise<void>((r) => setTimeout(r, CLIENT_RETRY_DELAY_MS));
         }
 
-        if (!res.ok) {
+        if (!res || !res.ok) {
           setTranscribeErrorDetails(
             data.details ||
-              `HTTP ${res.status} · ${audioMime} (${audioSizeKb} KB via ${extractMethod})`
+              `HTTP ${res?.status ?? 'network'} · ${audioMime} (${audioSizeKb} KB via ${extractMethod})`
           );
-          throw new Error(data.error || `Transcription request failed (HTTP ${res.status}).`);
+          throw new Error(
+            data.error || `Transcription request failed (HTTP ${res?.status ?? 'network'}).`
+          );
         }
 
         const repaired = repairTimestamps(data.words ?? [], dur);

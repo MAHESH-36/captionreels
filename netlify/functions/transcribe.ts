@@ -1,23 +1,12 @@
 import type { Context } from '@netlify/functions';
 import { GoogleGenAI, Type } from '@google/genai';
 import { parseGeminiTranscript } from '../../src/utils/captions';
+import {
+  TRANSCRIBE_FALLBACK_MODELS,
+  runWithModelFallback,
+} from '../../src/utils/transcribeRetry';
 
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB limit for compressed mono audio
-const CANDIDATE_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro'] as const;
-
-function isModelUnavailableError(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    status === 400 ||
-    status === 404 ||
-    msg.includes('unknown_model') ||
-    msg.includes('not_found') ||
-    msg.includes('no longer available') ||
-    msg.includes('model not found') ||
-    msg.includes('unable to find suitable provider')
-  );
-}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -195,12 +184,9 @@ export default async function handler(req: Request, _context: Context): Promise<
   };
 
   try {
-    let lastModelErr: unknown = null;
-    let rawText = '';
-    let modelUsed: string = CANDIDATE_MODELS[0];
-
-    for (const model of CANDIDATE_MODELS) {
-      try {
+    const { value: rawText, modelUsed } = await runWithModelFallback(
+      TRANSCRIBE_FALLBACK_MODELS,
+      async (model) => {
         const response = await ai.models.generateContent({
           model,
           contents: [
@@ -226,22 +212,9 @@ export default async function handler(req: Request, _context: Context): Promise<
             responseSchema,
           },
         });
-
-        rawText = response.text ?? '';
-        modelUsed = model;
-        lastModelErr = null;
-        break;
-      } catch (err) {
-        lastModelErr = err;
-        if (!isModelUnavailableError(err)) {
-          throw err;
-        }
+        return response.text ?? '';
       }
-    }
-
-    if (lastModelErr) {
-      throw lastModelErr;
-    }
+    );
 
     const result = parseGeminiTranscript(rawText, durationSec);
     if (result.error) {

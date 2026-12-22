@@ -21,6 +21,13 @@ import {
   formatExportError,
   withTimeout,
 } from './exportConfig';
+import {
+  RETRY_BACKOFF_MS,
+  TRANSCRIBE_FALLBACK_MODELS,
+  isRetryableHttpStatus,
+  isTransientApiError,
+  runWithModelFallback,
+} from './transcribeRetry';
 import { createStyleFromPreset } from './presets';
 
 test('validateVideoFile accepts mobile .mov/.mp4/.m4v/.3gp with empty MIME type', () => {
@@ -235,4 +242,69 @@ test('withTimeout resolves fast promises and rejects stalled operations', async 
     () => withTimeout(new Promise(() => {}), 30, 'Video encoder flush'),
     /Video encoder flush timed out/
   );
+});
+
+test('runWithModelFallback follows exact model order with 800ms/1600ms backoff on 503/429/5xx', async () => {
+  assert.deepEqual(TRANSCRIBE_FALLBACK_MODELS, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+    'gemini-2.5-pro',
+  ]);
+  assert.deepEqual(RETRY_BACKOFF_MS, [800, 1600]);
+  assert.equal(isRetryableHttpStatus(503), true);
+  assert.equal(isRetryableHttpStatus(429), true);
+  assert.equal(isRetryableHttpStatus(500), true);
+  assert.equal(isRetryableHttpStatus(422), false);
+  assert.equal(isTransientApiError(Object.assign(new Error('high demand'), { status: 503 })), true);
+
+  const calls: string[] = [];
+  const waits: number[] = [];
+
+  const result = await runWithModelFallback(
+    TRANSCRIBE_FALLBACK_MODELS,
+    async (model) => {
+      calls.push(model);
+      if (model === 'gemini-3.5-flash-lite') {
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      }
+      if (model === 'gemini-3.8-flash') {
+        throw Object.assign(new Error('model not found'), { status: 404 });
+      }
+      if (model === 'gemini-4-hydrogen') {
+        return 'ok-hydrogen';
+      }
+      throw new Error('should not reach');
+    },
+    async (ms) => {
+      waits.push(ms);
+    }
+  );
+
+  assert.equal(result.value, 'ok-hydrogen');
+  assert.equal(result.modelUsed, 'gemini-4-hydrogen');
+  assert.deepEqual(calls, [
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
+  ]);
+  assert.deepEqual(waits, [800, 1600]);
+
+  // Auth error fails fast without retrying or advancing
+  const authCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      runWithModelFallback(
+        TRANSCRIBE_FALLBACK_MODELS,
+        async (model) => {
+          authCalls.push(model);
+          throw Object.assign(new Error('API_KEY_INVALID'), { status: 403 });
+        },
+        async () => {}
+      ),
+    /API_KEY_INVALID/
+  );
+  assert.deepEqual(authCalls, ['gemini-3.5-flash-lite']);
 });

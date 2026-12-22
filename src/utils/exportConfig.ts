@@ -1,8 +1,13 @@
 export const H264_CODEC_CANDIDATES = [
   'avc1.64002a', // High Profile Level 4.2 (crisp 1080x1920)
   'avc1.4d002a', // Main Profile Level 4.2 (broad Android/desktop support)
-  'avc1.42002a', // Baseline Profile Level 4.2 (high compatibility fallback)
+  'avc1.42002a', // Baseline Profile Level 4.2
+  'avc1.42E01E', // Constrained Baseline Level 3.0 (maximum compatibility)
 ] as const;
+
+export const EXPORT_AUDIO_SAMPLE_RATE = 48_000;
+export const EXPORT_AUDIO_CHANNELS = 2;
+export const EXPORT_AUDIO_BITRATE = 128_000;
 
 /**
  * Guarantees strictly even positive dimensions required by H.264/YUV420 encoders.
@@ -14,8 +19,18 @@ export function ensureEvenDimension(value: number): number {
 }
 
 /**
+ * Guarantees strictly increasing microsecond timestamps (timestamp > lastTimestamp)
+ * so VideoEncoder and mp4-muxer never throw on duplicate or out-of-order frame times.
+ */
+export function nextMonotonicTimestampUs(rawSeconds: number, lastTimestampUs: number): number {
+  const safeSeconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? rawSeconds : 0;
+  const candidate = Math.round(safeSeconds * 1_000_000);
+  return candidate > lastTimestampUs ? candidate : lastTimestampUs + 1;
+}
+
+/**
  * Builds the single ordered WebCodecs H.264 probe list:
- * checks prefer-hardware across High -> Main -> Baseline first,
+ * checks prefer-hardware across all 4 codec strings first,
  * then falls back to no-preference ONCE before frame 0.
  */
 export function buildVideoEncoderConfigs(

@@ -15,10 +15,14 @@ import {
 } from './captions';
 import { computeCaptionCacheKey, getCaptionAnimationDuration } from './captionCache';
 import {
+  EXPORT_AUDIO_BITRATE,
+  EXPORT_AUDIO_CHANNELS,
+  EXPORT_AUDIO_SAMPLE_RATE,
   H264_CODEC_CANDIDATES,
   buildVideoEncoderConfigs,
   ensureEvenDimension,
   formatExportError,
+  nextMonotonicTimestampUs,
   withTimeout,
 } from './exportConfig';
 import {
@@ -223,13 +227,22 @@ test('buildVideoEncoderConfigs enforces even dimensions, latencyMode quality, an
     assert.equal(cfg.latencyMode, 'quality');
   }
 
-  // First 3 prefer hardware (High, Main, Baseline); next 3 use no-preference
+  // First 4 prefer hardware (High, Main, Baseline, Constrained Baseline); next 4 use no-preference
   assert.deepEqual(
-    configs.slice(0, 3).map((c) => c.codec),
-    ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a']
+    configs.slice(0, 4).map((c) => c.codec),
+    ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a', 'avc1.42E01E']
   );
   assert.equal(configs[0].hardwareAcceleration, 'prefer-hardware');
-  assert.equal(configs[3].hardwareAcceleration, 'no-preference');
+  assert.equal(configs[4].hardwareAcceleration, 'no-preference');
+  assert.equal(EXPORT_AUDIO_SAMPLE_RATE, 48_000);
+  assert.equal(EXPORT_AUDIO_CHANNELS, 2);
+  assert.equal(EXPORT_AUDIO_BITRATE, 128_000);
+
+  // Strict monotonic timestamp guard
+  assert.equal(nextMonotonicTimestampUs(0, -1), 0);
+  assert.equal(nextMonotonicTimestampUs(0, 0), 1);
+  assert.equal(nextMonotonicTimestampUs(0.033, 33_000), 33_001);
+  assert.equal(nextMonotonicTimestampUs(0.05, 33_001), 50_000);
 
   assert.equal(formatExportError(new Error('Unsupported profile')), 'Unsupported profile');
 });
